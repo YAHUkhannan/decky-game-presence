@@ -63,14 +63,23 @@ This plugin does three things instead:
 
 1. **Detect the current game.** It watches Steam’s running-app events. If Steam does not list the title in the overlay, it also reads the Steam App ID from the running process (the same `AppId=` / `SteamAppId=` values Steam already uses to launch the game) and looks up the name from your installed `appmanifest_*.acf` files or Discord’s public game list.
 2. **Match Discord’s official game.** It uses [Discord’s detectable applications list](https://discord.com/api/v10/applications/detectable) and the Steam App ID so the status uses Discord’s real application (name + cover), not a generic placeholder.
-3. **Keep a background Discord client only while you play.** The client runs at low priority and is stopped when the game exits. If `Xvfb` is installed, Discord starts on an invisible screen. That launch does not pass `--disable-gpu`, because current Discord also turns off software rendering and then dies before its activity socket is usable. If that client exits, or `Xvfb` is missing, Discord is opened minimized on the current screen. A Discord that is already open is reused when its activity socket answers. A second copy is not started, because Discord quits it as a secondary instance. Flatpak Discord is tried first, then the normal install. The Rich Presence connection stays open for the whole session so Discord does not fall back to the raw `.exe` name. **Reconnect** clears a failed start and tries again, including when no game is in the foreground.
+3. **Keep a background Discord client only while you play.** The client runs at low priority and is stopped when the game exits. If `Xvfb` is installed, Discord starts on an invisible screen. That launch does not pass `--disable-gpu`, because current Discord also turns off software rendering and then dies before its activity socket is usable. If that client exits, or `Xvfb` is missing, Discord is opened minimized on the current screen. A Discord that is already open is reused when its activity socket answers. A second copy is not started, because Discord quits it as a secondary instance. If you switched to [Discord Phoenix](#discord-phoenix), that is tried first. Then Flatpak Discord, then the normal install. The Rich Presence connection stays open for the whole session so Discord does not fall back to the raw `.exe` name. **Reconnect** clears a failed start and tries again, including when no game is in the foreground.
 
 This is Discord Rich Presence only. It does not Go Live, share video, or change what Steam friends see.
+
+### Discord Phoenix
+
+Phoenix is Discord's new client, written in Rust. When you have switched to it, the plugin runs Phoenix in the background instead of the old client. On a Steam Deck OLED the hidden Phoenix used about 225 MB, against roughly 980 MB for the old client (the sum of all its processes, so shared memory is counted more than once).
+
+- Switch in Discord under **Settings → Phoenix**. The plugin follows that choice and never turns Phoenix on for you.
+- This needs the normal Discord install and `Xvfb`. Without `Xvfb`, or if Phoenix does not start, the plugin uses the old client as before.
+- Phoenix keeps your login in the system keyring. If that keyring is still locked, which can happen when Game Mode starts right after a reboot, the plugin uses the old client instead.
+- No Phoenix page in Settings on Linux? Update your distro's Discord package. Older packages ship a launcher that cannot switch, and Discord hides the page. On Arch, `1.0.176-2` works.
 
 ## Requirements
 
 - Linux / Steam Deck / CachyOS Deckify (or similar) with Decky Loader
-- Discord installed and logged in. Flatpak (`com.discordapp.Discord`) is tried first, then the distro package.
+- Discord installed and logged in. Phoenix is tried first if you switched to it, then Flatpak (`com.discordapp.Discord`), then the distro package.
 - `Xvfb` is optional (`xorg-server-xvfb` on Arch). Without it, Discord opens minimized on the current screen instead of on an invisible one.
 
 ## Development

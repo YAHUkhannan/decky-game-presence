@@ -33,6 +33,14 @@ HEADLESS_FLAGS = [
     "--ozone-platform=x11",
 ]
 SESSION_FLAGS = ["--start-minimized"]
+# Discord Phoenix is the Rust client. It is not Electron, so it takes none of
+# the Chromium flags above.
+PHOENIX_FLAGS = ["--start-minimized"]
+PHOENIX_BIN = "discord-phoenix"
+PHOENIX_KEYCHAIN = "com.discord.libdiscord.storage.discord"
+# Phoenix answers in a few seconds. A long wait only delays the old client.
+PHOENIX_WAIT_SECONDS = 12
+HOST_VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
 
 USER = os.environ.get("DECKY_USER") or pwd.getpwuid(int(os.environ.get("DECKY_USER_ID", "1000"))).pw_name
 UID = int(os.environ.get("DECKY_USER_ID") or pwd.getpwnam(USER).pw_uid)
@@ -234,9 +242,9 @@ def _proc_environ(pid):
 
 
 def _discord_mains(kind=None):
-    """Main Discord processes for this user. Helpers (--type=) are ignored.
+    """Main Discord processes for this user. Helpers are ignored.
 
-    kind is "native" (distro / AUR install) or "flatpak".
+    kind is "native" (distro / AUR install, old client or Phoenix) or "flatpak".
     """
     found = []
     try:
@@ -250,12 +258,13 @@ def _discord_mains(kind=None):
         if _pid_uid(pid) != UID:
             continue
         cmd = _proc_cmdline(pid)
-        if not cmd or "--type=" in cmd:
+        # Phoenix renames its helpers, e.g. "Discord Helper (Crash Handler)".
+        if not cmd or "--type=" in cmd or cmd.startswith("Discord Helper"):
             continue
         low = cmd.lower()
         base = os.path.basename(cmd.split(" ", 1)[0])
         flatpak = "com.discordapp.discord" in low or "/.var/app/com.discordapp.discord" in low
-        native = base == "Discord" and not flatpak
+        native = base in ("Discord", PHOENIX_BIN) and not flatpak
         if flatpak:
             got = "flatpak"
         elif native:
@@ -293,6 +302,74 @@ def _run_as_user(cmd):
 
 def _discord_flags(hidden):
     return list(HEADLESS_FLAGS if hidden else SESSION_FLAGS)
+
+
+def _toml_root_string(path, key):
+    """Read one top-level string from the small TOML files Discord writes."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            lines = handle.read(65536).splitlines()
+    except OSError:
+        return None
+    pattern = re.compile(r'\s*' + re.escape(key) + r'\s*=\s*"([^"]*)"\s*(?:#.*)?$')
+    for line in lines:
+        if line.lstrip().startswith("["):
+            return None
+        match = pattern.match(line)
+        if match:
+            return match.group(1)
+    return None
+
+
+def phoenix_cmd():
+    """Command for Discord Phoenix, or None unless the user switched to it.
+
+    Discord downloads Phoenix before anyone opts in, so an installed copy alone
+    does not mean this account uses it.
+    """
+    cfg = _config_dir("native")
+    if _toml_root_string(os.path.join(cfg, "launcher_settings.toml"), "distribution") != "phoenix":
+        return None
+    version = _toml_root_string(os.path.join(cfg, "install-state", "phoenix.toml"), "next")
+    if not version or not HOST_VERSION_RE.fullmatch(version):
+        return None
+    binary = os.path.join(cfg, f"phoenix-{version}", "bin", PHOENIX_BIN)
+    if not os.access(binary, os.X_OK):
+        return None
+    return [binary, *PHOENIX_FLAGS]
+
+
+def phoenix_login_locked():
+    """True when Phoenix's login sits in a system keyring that is still locked.
+
+    Game Mode signs in without a password, so the keyring can stay locked after
+    a reboot. Phoenix would then have no login, and could ask for the keyring
+    password on top of a game. Searching does not open that prompt. Anything
+    unclear counts as unlocked, because the old client is the fallback anyway.
+    """
+    binary = _bin("busctl")
+    if not binary:
+        return False
+    env = _user_env(hidden=False)
+    env.pop("LD_LIBRARY_PATH", None)
+    cmd = [
+        binary, "--user", "--json=short", "--timeout=5", "call",
+        "org.freedesktop.secrets", "/org/freedesktop/secrets",
+        "org.freedesktop.Secret.Service", "SearchItems", "a{ss}", "1",
+        "service", PHOENIX_KEYCHAIN,
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, env=env, preexec_fn=_drop_privs, text=True, timeout=10)
+        unlocked, locked = json.loads(result.stdout)["data"]
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+        return False
+    return bool(locked) and not unlocked
+
+
+def _client_cmd(kind, hidden):
+    if kind == "phoenix":
+        return phoenix_cmd()
+    return native_cmd(hidden) if kind == "native" else flatpak_cmd(hidden)
 
 
 def native_cmd(hidden=True):
@@ -395,11 +472,11 @@ def start_hidden_discord(kind="native", hidden=None):
     """
     if hidden is None:
         hidden = _bin("Xvfb") is not None
-    cmd = native_cmd(hidden) if kind == "native" else flatpak_cmd(hidden)
+    cmd = _client_cmd(kind, hidden)
     if not cmd:
         log("No %s Discord install to start", kind)
         return False
-    if kind == "native" and _discord_mains("native"):
+    if kind in ("native", "phoenix") and _discord_mains("native"):
         log("Native Discord is running but its activity socket is not answering")
         return False
     if kind == "flatpak":
@@ -412,7 +489,8 @@ def start_hidden_discord(kind="native", hidden=None):
     if ipc_ready():
         log("Activity socket appeared before %s Discord was started", kind)
         return True
-    clear_stale_singleton(kind)
+    if kind != "phoenix":
+        clear_stale_singleton(kind)
     if hidden:
         hidden = ensure_xvfb()
     if not hidden:
@@ -422,7 +500,7 @@ def start_hidden_discord(kind="native", hidden=None):
             kind,
             wayland or display or "no display found",
         )
-        cmd = native_cmd(False) if kind == "native" else flatpak_cmd(False)
+        cmd = _client_cmd(kind, False)
         if not cmd:
             log("No %s Discord install to start", kind)
             return False
@@ -937,7 +1015,7 @@ class Plugin:
             return False
         if not started:
             return False
-        for _ in range(30):
+        for _ in range(PHOENIX_WAIT_SECONDS if kind == "phoenix" else 30):
             if await asyncio.to_thread(ipc_ready):
                 log("Discord IPC is live via %s", kind)
                 self._fails = 0
@@ -986,6 +1064,16 @@ class Plugin:
             log("Running Discord did not answer. Not starting a second copy.")
             return False
         log("No Discord activity socket is answering. Starting a background client.")
+        # Phoenix uses far less memory than the old client, so it goes first when
+        # the user has switched to it. It only runs on the hidden screen. If it
+        # fails there, the old client still gets its normal attempts.
+        if _bin("Xvfb") and await asyncio.to_thread(phoenix_cmd):
+            if await asyncio.to_thread(phoenix_login_locked):
+                log("Phoenix's login is in a locked keyring. Using the old client.")
+            elif await self._launch_once("phoenix", True):
+                return True
+            else:
+                log("Phoenix did not work in the background. Trying the old client.")
         # Flatpak is the Game Mode client for people who also keep an AUR
         # install (often with Equicord) for desktop mode. Try it first.
         if await self._launch("flatpak"):
